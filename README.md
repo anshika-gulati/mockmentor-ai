@@ -1,6 +1,6 @@
 # MockMentor AI
 
-A group interview practice app based on the supplied project synopsis. Create an account or sign in, then practice with interview setup, five questions, feedback, and a performance dashboard. Each account sees only its own interview history. Use SQLite on your computer, or configure PostgreSQL for an online deployment.
+A group interview practice app based on the supplied project synopsis. Create an account or sign in, then practice with interview setup, five questions, feedback, and a performance dashboard. Users can speak their answers for browser speech-to-text or type them. Select an interview in the dashboard to review its saved score, strengths, improvement suggestions, and answers. Each account sees only its own interview history. Use SQLite on your computer, or configure PostgreSQL for an online deployment.
 
 ## Run on Windows
 
@@ -10,7 +10,7 @@ A group interview practice app based on the supplied project synopsis. Create an
 4. On first use, create an account with a unique username and password. Each group member should use their own account and keep their password private. Anshika's existing interview records are assigned to the `anshika` username; she should create that account to see them.
 5. Select **Start your interview**, choose job role, difficulty, and interview focus, and optionally upload your resume.
 
-The question player uses your browser's built-in text-to-speech. Text from an uploaded resume is read locally and used to tailor one follow-up question. Feedback scores are generated locally from answer length, structure, specificity, and relevance; this version does not require an API key. Passwords are stored as salted hashes. When running locally, the database file on that computer is not encrypted.
+The question player uses your browser's built-in text-to-speech. Spoken answers are transcribed using the browser's Web Speech API; browser support and microphone permission are required, and some browsers may process speech online. The app saves the resulting transcript, not the audio. Text from an uploaded resume is read locally and used to tailor one follow-up question. Feedback scores are generated locally from answer length, structure, specificity, and relevance; this version does not require an API key. Passwords are stored as salted hashes. When running locally, the database file on that computer is not encrypted.
 
 ## Publish a shared online version
 

@@ -13,6 +13,106 @@ import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
 
+VOICE_ANSWER_COMPONENT = st.components.v2.component(
+    "mockmentor_voice_answer",
+    html="""
+    <div class="voice-answer-control">
+      <button class="voice-answer-button" type="button">🎙 Speak your answer</button>
+      <div class="voice-answer-status" aria-live="polite">Allow microphone access, then speak.</div>
+      <div class="voice-answer-preview">Your spoken words will appear here.</div>
+    </div>
+    """,
+    css="""
+    .voice-answer-control {font-family:var(--st-font);color:var(--st-text-color);}
+    .voice-answer-button {background:#17624e;color:white;border:0;border-radius:9px;padding:10px 16px;font-size:15px;cursor:pointer;}
+    .voice-answer-button:disabled {opacity:.7;cursor:wait;}
+    .voice-answer-status {font-size:13px;color:#68756f;margin-top:8px;}
+    .voice-answer-preview {font-size:14px;color:#263933;background:#f1f5f2;border-radius:8px;padding:10px 12px;margin-top:8px;min-height:22px;white-space:pre-wrap;}
+    """,
+    js="""
+    export default function(component) {
+      const { parentElement, data, setStateValue } = component;
+      const button = parentElement.querySelector('.voice-answer-button');
+      const status = parentElement.querySelector('.voice-answer-status');
+      const preview = parentElement.querySelector('.voice-answer-preview');
+      const initial = (data?.initial || '').trim();
+      let recognition = null;
+      let listening = false;
+      let additions = '';
+      let interim = '';
+
+      const showWords = () => {
+        const allWords = [initial, additions.trim(), interim.trim()].filter(Boolean).join(' ');
+        preview.textContent = allWords || 'Your spoken words will appear here.';
+      };
+
+      button.addEventListener('click', () => {
+        const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+        if (!SpeechRecognition) {
+          status.textContent = 'Speech input is unavailable in this browser. Try Chrome or Edge.';
+          return;
+        }
+        if (listening) {
+          button.disabled = true;
+          status.textContent = 'Finishing your answer…';
+          recognition.stop();
+          return;
+        }
+
+        additions = '';
+        interim = '';
+        recognition = new SpeechRecognition();
+        recognition.lang = 'en-IN';
+        recognition.continuous = true;
+        recognition.interimResults = true;
+        recognition.onstart = () => {
+          listening = true;
+          button.textContent = '⏹ Stop speaking';
+          status.textContent = 'Listening… speak your answer.';
+        };
+        recognition.onresult = (event) => {
+          interim = '';
+          for (let i = event.resultIndex; i < event.results.length; i++) {
+            const words = event.results[i][0].transcript.trim();
+            if (event.results[i].isFinal && words) additions += (additions ? ' ' : '') + words;
+            else interim += (interim ? ' ' : '') + words;
+          }
+          showWords();
+        };
+        recognition.onerror = (event) => {
+          status.textContent = event.error === 'not-allowed'
+            ? 'Microphone access is blocked. Allow it in your browser settings and try again.'
+            : 'Speech could not be captured. Check your microphone and try again.';
+        };
+        recognition.onend = () => {
+          listening = false;
+          button.disabled = false;
+          button.textContent = '🎙 Speak your answer';
+          interim = '';
+          const transcript = [initial, additions.trim()].filter(Boolean).join(' ').trim();
+          if (transcript && transcript !== initial) {
+            setStateValue('transcript', transcript);
+            status.textContent = 'Transcript added to your answer box. Review it before continuing.';
+          } else if (!status.textContent.startsWith('Microphone access is blocked')) {
+            status.textContent = 'No speech was captured. Try speaking a little closer to the microphone.';
+          }
+          showWords();
+        };
+        try {
+          recognition.start();
+        } catch (error) {
+          listening = false;
+          button.disabled = false;
+          status.textContent = 'Could not start speech input. Try again.';
+        }
+      });
+
+      showWords();
+      return () => { if (recognition && listening) recognition.abort(); };
+    }
+    """,
+)
+
 APP_DIR = Path(__file__).parent
 DB_PATH = APP_DIR / "mockmentor.db"
 st.set_page_config(page_title="MockMentor AI", page_icon="🎙️", layout="wide", initial_sidebar_state="collapsed")
@@ -99,13 +199,16 @@ def db():
         con.execute("CREATE TABLE IF NOT EXISTS users (username TEXT PRIMARY KEY, display_name TEXT NOT NULL, password_salt TEXT NOT NULL, password_hash TEXT NOT NULL, created_at TEXT NOT NULL)")
         con.execute("CREATE TABLE IF NOT EXISTS interviews (id BIGSERIAL PRIMARY KEY, created_at TEXT, role TEXT, focus TEXT, difficulty TEXT, score DOUBLE PRECISION, strengths TEXT, improvements TEXT, answers TEXT, user_id TEXT)")
         con.execute("ALTER TABLE interviews ADD COLUMN IF NOT EXISTS user_id TEXT")
+        con.execute("ALTER TABLE interviews ADD COLUMN IF NOT EXISTS questions TEXT")
     else:
         con = sqlite3.connect(DB_PATH)
         con.execute("CREATE TABLE IF NOT EXISTS users (username TEXT PRIMARY KEY, display_name TEXT NOT NULL, password_salt TEXT NOT NULL, password_hash TEXT NOT NULL, created_at TEXT NOT NULL)")
-        con.execute("CREATE TABLE IF NOT EXISTS interviews (id INTEGER PRIMARY KEY, created_at TEXT, role TEXT, focus TEXT, difficulty TEXT, score REAL, strengths TEXT, improvements TEXT, answers TEXT, user_id TEXT)")
+        con.execute("CREATE TABLE IF NOT EXISTS interviews (id INTEGER PRIMARY KEY, created_at TEXT, role TEXT, focus TEXT, difficulty TEXT, score REAL, strengths TEXT, improvements TEXT, answers TEXT, user_id TEXT, questions TEXT)")
         columns = {row[1] for row in con.execute("PRAGMA table_info(interviews)")}
         if "user_id" not in columns:
             con.execute("ALTER TABLE interviews ADD COLUMN user_id TEXT")
+        if "questions" not in columns:
+            con.execute("ALTER TABLE interviews ADD COLUMN questions TEXT")
     # Existing project history belongs to Anshika; new accounts start with an empty history.
     con.execute("UPDATE interviews SET user_id='anshika' WHERE user_id IS NULL OR user_id=''")
     anshika = con.execute("SELECT username FROM users WHERE lower(display_name)='anshika' ORDER BY CASE WHEN username='anshika' THEN 0 ELSE 1 END LIMIT 1").fetchone()
@@ -246,6 +349,8 @@ def setup():
                 excerpt = re.sub(r"\s+", " ", st.session_state.resume_text).strip()[:180]
                 st.session_state.questions[1] = f"Your resume mentions: ‘{excerpt}…’ What was your contribution, and what impact did it have?"
             st.session_state.answers = [""] * len(st.session_state.questions)
+            for answer_index in range(len(st.session_state.questions)):
+                st.session_state.pop(f"answer_{answer_index}", None)
             st.session_state.q_index = 0
             st.session_state.page = "interview"
             st.rerun()
@@ -261,8 +366,21 @@ def interview():
     speech = json.dumps(question)
     components.html(f"""<button onclick='let u=new SpeechSynthesisUtterance({speech});u.rate=0.94;speechSynthesis.cancel();speechSynthesis.speak(u)' style='margin-top:12px;padding:10px 16px;border:0;border-radius:9px;background:#17624e;color:white;font-size:15px;cursor:pointer'>▶ Hear question aloud</button>""", height=55)
     st.caption("Use your browser’s built-in voice to hear the question, then answer below.")
-    prior = st.session_state.answers[idx]
-    answer = st.text_area("Your answer", value=prior, key=f"answer_{idx}", height=190, placeholder="Use a specific example and explain your actions and the result…")
+    answer_key = f"answer_{idx}"
+    if answer_key not in st.session_state:
+        st.session_state[answer_key] = st.session_state.answers[idx]
+    prior = st.session_state[answer_key]
+    voice_key = f"voice_{idx}_{hashlib.sha1(prior.encode('utf-8')).hexdigest()[:10]}"
+    voice_result = VOICE_ANSWER_COMPONENT(
+        data={"initial": prior},
+        default={"transcript": prior},
+        on_transcript_change=lambda: None,
+        key=voice_key,
+    )
+    if voice_result.transcript and voice_result.transcript != prior:
+        st.session_state[answer_key] = voice_result.transcript
+    st.caption("Or type below. Your browser transcribes speech and may use an online service; the app saves the transcript, not the audio.")
+    answer = st.text_area("Your answer", key=answer_key, height=190, placeholder="Speak above or type an example and explain your actions and the result…")
     st.session_state.answers[idx] = answer
     col1, col2 = st.columns([1, 1])
     with col1:
@@ -282,7 +400,7 @@ def interview():
                 strengths = list(dict.fromkeys(x for r in results for x in r["strengths"]))[:3]
                 improvements = list(dict.fromkeys(x for r in results for x in r["improvements"]))[:3]
                 st.session_state.result = {"score":avg,"results":results,"strengths":strengths,"improvements":improvements}
-                con=db(); con.execute("INSERT INTO interviews(created_at,role,focus,difficulty,score,strengths,improvements,answers,user_id) VALUES(?,?,?,?,?,?,?,?,?)",(datetime.now().isoformat(timespec="seconds"),st.session_state.role,st.session_state.focus,st.session_state.difficulty,avg,json.dumps(strengths),json.dumps(improvements),json.dumps(st.session_state.answers),st.session_state.user["username"])); con.commit(); con.close()
+                con=db(); con.execute("INSERT INTO interviews(created_at,role,focus,difficulty,score,strengths,improvements,answers,user_id,questions) VALUES(?,?,?,?,?,?,?,?,?,?)",(datetime.now().isoformat(timespec="seconds"),st.session_state.role,st.session_state.focus,st.session_state.difficulty,avg,json.dumps(strengths),json.dumps(improvements),json.dumps(st.session_state.answers),st.session_state.user["username"],json.dumps(st.session_state.questions))); con.commit(); con.close()
                 st.session_state.page="feedback"; st.rerun()
 
 def feedback():
@@ -313,12 +431,12 @@ def feedback():
 def dashboard():
     st.markdown("<div class='eyebrow'>YOUR PRACTICE HISTORY</div>",unsafe_allow_html=True)
     st.title("Performance dashboard")
-    con=db(); rows=con.execute("SELECT created_at,role,focus,difficulty,score FROM interviews WHERE user_id=? ORDER BY id DESC", (st.session_state.user["username"],)).fetchall(); con.close()
+    con=db(); rows=con.execute("SELECT id,created_at,role,focus,difficulty,score,strengths,improvements,answers,questions FROM interviews WHERE user_id=? ORDER BY id DESC", (st.session_state.user["username"],)).fetchall(); con.close()
     if not rows:
         st.info("Your dashboard will show your scores and practice history after your first interview.")
         if st.button("Start your first interview",type="primary"): set_page("setup"); st.rerun()
     else:
-        df=pd.DataFrame(rows,columns=["Date","Job role","Focus","Difficulty","Score"])
+        df=pd.DataFrame([(r[1],r[2],r[3],r[4],r[5]) for r in rows],columns=["Date","Job role","Focus","Difficulty","Score"])
         a,b,c=st.columns(3)
         a.metric("Interviews completed",len(df)); b.metric("Average score",f"{df.Score.mean():.1f}/10"); c.metric("Best score",f"{df.Score.max():.1f}/10")
         st.subheader("Score over time")
@@ -326,7 +444,47 @@ def dashboard():
         st.line_chart(chart.set_index("Interview")["Score"],y_label="Score out of 10")
         st.subheader("Recent interviews")
         df["Date"]=pd.to_datetime(df["Date"]).dt.strftime("%b %d, %Y · %I:%M %p")
-        st.dataframe(df,use_container_width=True,hide_index=True)
+        st.caption("Select an interview row to open its individual report.")
+        selected_table=st.dataframe(df,use_container_width=True,hide_index=True,key="interview_history",on_select="rerun",selection_mode="single-row")
+        selected_rows=selected_table.selection.rows
+        if selected_rows:
+            record=rows[selected_rows[0]]
+            st.divider()
+            st.subheader("Individual interview report")
+            st.caption(f"{pd.to_datetime(record[1]).strftime('%b %d, %Y · %I:%M %p')} · {record[2]} · {record[3]} · {record[4]}")
+            st.metric("Overall score",f"{record[5]}/10")
+            try:
+                strengths=json.loads(record[6] or "[]")
+            except (TypeError,ValueError):
+                strengths=[]
+            try:
+                improvements=json.loads(record[7] or "[]")
+            except (TypeError,ValueError):
+                improvements=[]
+            left,right=st.columns(2)
+            with left:
+                st.markdown("#### What went well")
+                for item in strengths: st.success(item)
+                if not strengths: st.info("No strengths were saved for this interview.")
+            with right:
+                st.markdown("#### What to improve")
+                for item in improvements: st.info(item)
+                if not improvements: st.info("No improvement notes were saved for this interview.")
+            try:
+                answers=json.loads(record[8] or "[]")
+            except (TypeError,ValueError):
+                answers=[]
+            if answers:
+                with st.expander("Review answers"):
+                    try:
+                        saved_questions=json.loads(record[9] or "[]")
+                    except (TypeError,ValueError):
+                        saved_questions=[]
+                    for index,answer in enumerate(answers,1):
+                        st.markdown(f"**Answer {index}**")
+                        if index <= len(saved_questions):
+                            st.caption(saved_questions[index-1])
+                        st.write(answer or "No answer saved.")
     if st.button("← Back to home"): set_page("home"); st.rerun()
 
 def main():
