@@ -1,0 +1,14 @@
+.venv/
+**/.venv/
+__pycache__/
+**/__pycache__/
+mockmentor.db
+mockmentor.db-shm
+mockmentor.db-wal
+**/mockmentor.db
+**/mockmentor.db-shm
+**/mockmentor.db-wal
+.streamlit/secrets.toml
+**/.streamlit/secrets.toml
+.env
+MOCKMENTOR-AI/
