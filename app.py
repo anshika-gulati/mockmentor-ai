@@ -197,18 +197,21 @@ def db():
         import psycopg
         con = PostgresConnection(psycopg.connect(database_url, sslmode="require", connect_timeout=10))
         con.execute("CREATE TABLE IF NOT EXISTS users (username TEXT PRIMARY KEY, display_name TEXT NOT NULL, password_salt TEXT NOT NULL, password_hash TEXT NOT NULL, created_at TEXT NOT NULL)")
-        con.execute("CREATE TABLE IF NOT EXISTS interviews (id BIGSERIAL PRIMARY KEY, created_at TEXT, role TEXT, focus TEXT, difficulty TEXT, score DOUBLE PRECISION, strengths TEXT, improvements TEXT, answers TEXT, user_id TEXT)")
+        con.execute("CREATE TABLE IF NOT EXISTS interviews (id BIGSERIAL PRIMARY KEY, created_at TEXT, role TEXT, focus TEXT, difficulty TEXT, score DOUBLE PRECISION, strengths TEXT, improvements TEXT, answers TEXT, user_id TEXT, feedback_mode TEXT)")
         con.execute("ALTER TABLE interviews ADD COLUMN IF NOT EXISTS user_id TEXT")
         con.execute("ALTER TABLE interviews ADD COLUMN IF NOT EXISTS questions TEXT")
+        con.execute("ALTER TABLE interviews ADD COLUMN IF NOT EXISTS feedback_mode TEXT")
     else:
         con = sqlite3.connect(DB_PATH)
         con.execute("CREATE TABLE IF NOT EXISTS users (username TEXT PRIMARY KEY, display_name TEXT NOT NULL, password_salt TEXT NOT NULL, password_hash TEXT NOT NULL, created_at TEXT NOT NULL)")
-        con.execute("CREATE TABLE IF NOT EXISTS interviews (id INTEGER PRIMARY KEY, created_at TEXT, role TEXT, focus TEXT, difficulty TEXT, score REAL, strengths TEXT, improvements TEXT, answers TEXT, user_id TEXT, questions TEXT)")
+        con.execute("CREATE TABLE IF NOT EXISTS interviews (id INTEGER PRIMARY KEY, created_at TEXT, role TEXT, focus TEXT, difficulty TEXT, score REAL, strengths TEXT, improvements TEXT, answers TEXT, user_id TEXT, questions TEXT, feedback_mode TEXT)")
         columns = {row[1] for row in con.execute("PRAGMA table_info(interviews)")}
         if "user_id" not in columns:
             con.execute("ALTER TABLE interviews ADD COLUMN user_id TEXT")
         if "questions" not in columns:
             con.execute("ALTER TABLE interviews ADD COLUMN questions TEXT")
+        if "feedback_mode" not in columns:
+            con.execute("ALTER TABLE interviews ADD COLUMN feedback_mode TEXT")
     # Existing project history belongs to Anshika; new accounts start with an empty history.
     con.execute("UPDATE interviews SET user_id='anshika' WHERE user_id IS NULL OR user_id=''")
     anshika = con.execute("SELECT username FROM users WHERE lower(display_name)='anshika' ORDER BY CASE WHEN username='anshika' THEN 0 ELSE 1 END LIMIT 1").fetchone()
@@ -311,6 +314,100 @@ def score_answer(answer, question, resume=""):
     if signal_count < 2: improvements.append("Organize the answer as situation, action, and result for a clearer story.")
     return {"score": overall, "relevance": round(relevance*10,1), "communication": round((.4+structure*.6)*10,1), "completeness": round((.25+length*.75)*10,1), "strengths": strengths, "improvements": improvements or ["Add one measurable detail to make an already strong answer more memorable."]}
 
+def gemini_api_key():
+    """Read the Gemini key from Streamlit secrets or a local environment variable."""
+    try:
+        key = st.secrets.get("GEMINI_API_KEY", "")
+    except Exception:
+        key = ""
+    return key or os.environ.get("GEMINI_API_KEY", "")
+
+def gemini_json(prompt, schema):
+    """Call Gemini without storing the interaction remotely and return its JSON result."""
+    from google import genai
+
+    client = genai.Client(api_key=gemini_api_key())
+    try:
+        model = st.secrets.get("GEMINI_MODEL", "gemini-3.8-flash")
+    except Exception:
+        model = "gemini-3.8-flash"
+    response = client.interactions.create(
+        model=model,
+        input=prompt,
+        store=False,
+        response_format=[{"type": "text", "mime_type": "application/json", "schema": schema}],
+    )
+    return json.loads(response.output_text)
+
+def generate_ai_questions(role, focus, difficulty, resume_text=""):
+    schema = {
+        "type": "object",
+        "properties": {"questions": {"type": "array", "items": {"type": "string"}}},
+        "required": ["questions"],
+    }
+    resume_context = re.sub(r"\s+", " ", resume_text).strip()[:5000] if resume_text else "No resume provided."
+    prompt = (
+        "Create exactly five clear, realistic mock interview questions. "
+        "Return only the requested JSON. Questions must fit the role, focus, and difficulty. "
+        "Do not ask for a company name or job description. Avoid duplicates and do not include answers.\n"
+        f"Role: {role}\nFocus: {focus}\nDifficulty: {difficulty}\nResume context: {resume_context}"
+    )
+    data = gemini_json(prompt, schema)
+    questions = [str(q).strip() for q in data.get("questions", []) if str(q).strip()]
+    if len(questions) != 5:
+        raise ValueError("Gemini did not return exactly five questions.")
+    return questions
+
+def evaluate_interview_with_ai(answers, questions, role, focus, difficulty):
+    result_schema = {
+        "type": "object",
+        "properties": {
+            "score": {"type": "number"},
+            "relevance": {"type": "number"},
+            "communication": {"type": "number"},
+            "completeness": {"type": "number"},
+            "strengths": {"type": "array", "items": {"type": "string"}},
+            "improvements": {"type": "array", "items": {"type": "string"}},
+        },
+        "required": ["score", "relevance", "communication", "completeness", "strengths", "improvements"],
+    }
+    schema = {
+        "type": "object",
+        "properties": {
+            "results": {"type": "array", "items": result_schema},
+            "strengths": {"type": "array", "items": {"type": "string"}},
+            "improvements": {"type": "array", "items": {"type": "string"}},
+        },
+        "required": ["results", "strengths", "improvements"],
+    }
+    qa_pairs = "\n\n".join(f"Question {i}: {q}\nAnswer {i}: {a}" for i, (q, a) in enumerate(zip(questions, answers), 1))
+    prompt = (
+        "You are a constructive interview coach. Evaluate each answer fairly and specifically. "
+        "Score each dimension from 0 to 10: relevance to the question, communication/structure, "
+        "and completeness/specific evidence. The per-answer score should be their balanced overall score. "
+        "Give concise, supportive strengths and actionable improvements. Do not reward length alone. "
+        "Do not invent facts about the candidate. Return one result per question in the same order, "
+        "plus up to three overall strengths and improvements.\n"
+        f"Role: {role}\nFocus: {focus}\nDifficulty: {difficulty}\n{qa_pairs}"
+    )
+    data = gemini_json(prompt, schema)
+    raw_results = data.get("results", [])
+    if len(raw_results) != len(questions):
+        raise ValueError("Gemini returned an unexpected number of answer reviews.")
+    results = []
+    for item in raw_results:
+        results.append({
+            "score": round(max(0, min(10, float(item["score"]))), 1),
+            "relevance": round(max(0, min(10, float(item["relevance"]))), 1),
+            "communication": round(max(0, min(10, float(item["communication"]))), 1),
+            "completeness": round(max(0, min(10, float(item["completeness"]))), 1),
+            "strengths": [str(x).strip() for x in item.get("strengths", []) if str(x).strip()][:3],
+            "improvements": [str(x).strip() for x in item.get("improvements", []) if str(x).strip()][:3],
+        })
+    overall_strengths = [str(x).strip() for x in data.get("strengths", []) if str(x).strip()][:3]
+    overall_improvements = [str(x).strip() for x in data.get("improvements", []) if str(x).strip()][:3]
+    return results, overall_strengths, overall_improvements
+
 def landing():
     _, center, _ = st.columns([1, 2, 1])
     with center:
@@ -325,6 +422,7 @@ def setup():
     st.markdown("<div class='eyebrow'>PERSONALIZE YOUR SESSION</div>", unsafe_allow_html=True)
     st.title("Set up your interview")
     st.caption("Choose a role, focus, and difficulty. Uploading a resume is optional.")
+    ai_key_available = bool(gemini_api_key())
     with st.form("setup_form"):
         resume = st.file_uploader("Upload your resume (optional)", type=["pdf", "docx", "txt"])
         role = st.selectbox("Job role", ROLES)
@@ -332,6 +430,11 @@ def setup():
         left, right = st.columns(2)
         difficulty = left.selectbox("Difficulty level", LEVELS, index=1)
         focus = right.selectbox("Interview focus", FOCUSES, index=0)
+        if ai_key_available:
+            use_gemini = st.checkbox("Use Gemini AI for questions and feedback (sends resume text and answers to Google)")
+        else:
+            use_gemini = False
+            st.caption("AI features are not connected yet. Add a Gemini API key to enable them; the built-in practice and feedback will still work.")
         if st.form_submit_button("Continue to interview", type="primary", use_container_width=True):
             st.session_state.resume_text = ""
             if resume:
@@ -344,8 +447,20 @@ def setup():
             st.session_state.role = custom_role.strip() or "Professional"
             st.session_state.difficulty = difficulty
             st.session_state.focus = focus
-            st.session_state.questions = QUESTION_BANK[focus][:5]
-            if st.session_state.get("resume_text"):
+            st.session_state.ai_enabled = bool(ai_key_available and use_gemini)
+            st.session_state.ai_question_error = False
+            st.session_state.ai_feedback_error = False
+            if st.session_state.ai_enabled:
+                try:
+                    st.session_state.questions = generate_ai_questions(
+                        st.session_state.role, focus, difficulty, st.session_state.get("resume_text", "")
+                    )
+                except Exception:
+                    st.session_state.questions = QUESTION_BANK[focus][:5]
+                    st.session_state.ai_question_error = True
+            else:
+                st.session_state.questions = QUESTION_BANK[focus][:5]
+            if st.session_state.get("resume_text") and not st.session_state.ai_enabled:
                 excerpt = re.sub(r"\s+", " ", st.session_state.resume_text).strip()[:180]
                 st.session_state.questions[1] = f"Your resume mentions: ‘{excerpt}…’ What was your contribution, and what impact did it have?"
             st.session_state.answers = [""] * len(st.session_state.questions)
@@ -359,6 +474,8 @@ def setup():
 def interview():
     questions = st.session_state.questions
     idx = st.session_state.q_index
+    if st.session_state.get("ai_question_error") and idx == 0:
+        st.info("Gemini could not create questions this time, so this session is using the built-in question set.")
     st.progress(idx / len(questions), text=f"Question {idx+1} of {len(questions)}")
     st.markdown(f"### {st.session_state.role} · {st.session_state.focus} · {st.session_state.difficulty}")
     question = questions[idx]
@@ -395,12 +512,26 @@ def interview():
                 st.session_state.q_index += 1
                 st.rerun()
             else:
-                results = [score_answer(a, q) for a, q in zip(st.session_state.answers, questions)]
+                feedback_mode = "Rule-based"
+                overall_strengths = []
+                overall_improvements = []
+                if st.session_state.get("ai_enabled"):
+                    try:
+                        results, overall_strengths, overall_improvements = evaluate_interview_with_ai(
+                            st.session_state.answers, questions, st.session_state.role,
+                            st.session_state.focus, st.session_state.difficulty,
+                        )
+                        feedback_mode = "Gemini AI"
+                    except Exception:
+                        results = [score_answer(a, q) for a, q in zip(st.session_state.answers, questions)]
+                        st.session_state.ai_feedback_error = True
+                else:
+                    results = [score_answer(a, q) for a, q in zip(st.session_state.answers, questions)]
                 avg = round(sum(r["score"] for r in results)/len(results), 1)
-                strengths = list(dict.fromkeys(x for r in results for x in r["strengths"]))[:3]
-                improvements = list(dict.fromkeys(x for r in results for x in r["improvements"]))[:3]
-                st.session_state.result = {"score":avg,"results":results,"strengths":strengths,"improvements":improvements}
-                con=db(); con.execute("INSERT INTO interviews(created_at,role,focus,difficulty,score,strengths,improvements,answers,user_id,questions) VALUES(?,?,?,?,?,?,?,?,?,?)",(datetime.now().isoformat(timespec="seconds"),st.session_state.role,st.session_state.focus,st.session_state.difficulty,avg,json.dumps(strengths),json.dumps(improvements),json.dumps(st.session_state.answers),st.session_state.user["username"],json.dumps(st.session_state.questions))); con.commit(); con.close()
+                strengths = overall_strengths or list(dict.fromkeys(x for r in results for x in r["strengths"]))[:3]
+                improvements = overall_improvements or list(dict.fromkeys(x for r in results for x in r["improvements"]))[:3]
+                st.session_state.result = {"score":avg,"results":results,"strengths":strengths,"improvements":improvements,"feedback_mode":feedback_mode}
+                con=db(); con.execute("INSERT INTO interviews(created_at,role,focus,difficulty,score,strengths,improvements,answers,user_id,questions,feedback_mode) VALUES(?,?,?,?,?,?,?,?,?,?,?)",(datetime.now().isoformat(timespec="seconds"),st.session_state.role,st.session_state.focus,st.session_state.difficulty,avg,json.dumps(strengths),json.dumps(improvements),json.dumps(st.session_state.answers),st.session_state.user["username"],json.dumps(st.session_state.questions),feedback_mode)); con.commit(); con.close()
                 st.session_state.page="feedback"; st.rerun()
 
 def feedback():
@@ -408,6 +539,9 @@ def feedback():
     st.markdown("<div class='eyebrow'>INTERVIEW COMPLETE</div>",unsafe_allow_html=True)
     st.title("Your feedback")
     st.caption(f"{st.session_state.role} · {st.session_state.focus} · {st.session_state.difficulty}")
+    st.caption("Feedback by Gemini AI" if result.get("feedback_mode") == "Gemini AI" else "Feedback by the built-in scoring rules")
+    if st.session_state.get("ai_question_error") or st.session_state.get("ai_feedback_error"):
+        st.info("Gemini was unavailable for part of this session, so the app used its built-in question or scoring rules instead.")
     a,b,c=st.columns(3)
     a.metric("Overall score",f"{result['score']}/10")
     a.progress(min(result['score']/10,1))
@@ -431,7 +565,7 @@ def feedback():
 def dashboard():
     st.markdown("<div class='eyebrow'>YOUR PRACTICE HISTORY</div>",unsafe_allow_html=True)
     st.title("Performance dashboard")
-    con=db(); rows=con.execute("SELECT id,created_at,role,focus,difficulty,score,strengths,improvements,answers,questions FROM interviews WHERE user_id=? ORDER BY id DESC", (st.session_state.user["username"],)).fetchall(); con.close()
+    con=db(); rows=con.execute("SELECT id,created_at,role,focus,difficulty,score,strengths,improvements,answers,questions,feedback_mode FROM interviews WHERE user_id=? ORDER BY id DESC", (st.session_state.user["username"],)).fetchall(); con.close()
     if not rows:
         st.info("Your dashboard will show your scores and practice history after your first interview.")
         if st.button("Start your first interview",type="primary"): set_page("setup"); st.rerun()
@@ -452,6 +586,8 @@ def dashboard():
             st.divider()
             st.subheader("Individual interview report")
             st.caption(f"{pd.to_datetime(record[1]).strftime('%b %d, %Y · %I:%M %p')} · {record[2]} · {record[3]} · {record[4]}")
+            if len(record) > 10 and record[10]:
+                st.caption(f"Evaluation: {record[10]}")
             st.metric("Overall score",f"{record[5]}/10")
             try:
                 strengths=json.loads(record[6] or "[]")
